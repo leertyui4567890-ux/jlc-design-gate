@@ -1,0 +1,68 @@
+{
+  "projectId": "case1-usbc-tp4056-clean",
+  "components": {
+    "usb1": {
+      "props": {
+        "Designator": "USB1",
+        "Manufacturer Part": "TYPE-C 16PIN 2MD(073)",
+        "FootprintName": "USB-C-SMD_TYPE-C-16PIN-2MD-073",
+        "Supplier Part": "C2765186"
+      },
+      "pinInfoMap": {
+        "A1B12": {"number": "A1B12", "name": "GND", "net": "GND"},
+        "B1A12": {"number": "B1A12", "name": "GND", "net": "GND"},
+        "A4B9": {"number": "A4B9", "name": "VBUS", "net": "VBUS_5V"},
+        "B4A9": {"number": "B4A9", "name": "VBUS", "net": "VBUS_5V"},
+        "A5": {"number": "A5", "name": "CC1", "net": "USB_CC1"},
+        "B5": {"number": "B5", "name": "CC2", "net": "USB_CC2"}
+      }
+    },
+    "r1": {
+      "props": {"Designator": "R1", "Value": "5.1k", "FootprintName": "R0603"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "USB_CC1"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "r2": {
+      "props": {"Designator": "R2", "Value": "5.1k", "FootprintName": "R0603"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "USB_CC2"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "c1": {
+      "props": {"Designator": "C1", "Value": "10uF", "Voltage Rated": "25V", "FootprintName": "C0805"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VBUS_5V"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "u1": {
+      "props": {"Designator": "U1", "Manufacturer Part": "TP4056", "FootprintName": "ESOP-8"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "TEMP", "net": "GND"},
+        "2": {"number": "2", "name": "PROG", "net": "TP_PROG"},
+        "3": {"number": "3", "name": "GND", "net": "GND"},
+        "4": {"number": "4", "name": "VCC", "net": "VBUS_5V"},
+        "5": {"number": "5", "name": "BAT", "net": "VBAT"},
+        "8": {"number": "8", "name": "CE", "net": "VBUS_5V"},
+        "9": {"number": "9", "name": "EP", "net": "GND"}
+      }
+    },
+    "r3": {
+      "props": {"Designator": "R3", "Value": "2k", "FootprintName": "R0603"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "TP_PROG"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "c2": {
+      "props": {"Designator": "C2", "Value": "10uF", "Voltage Rated": "16V", "FootprintName": "C0805"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VBAT"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    }
+  }
+}

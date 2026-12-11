@@ -1,0 +1,44 @@
+{
+  "projectId": "case2-defective-12v-pmos",
+  "components": {
+    "u1": {
+      "props": {"Designator": "U1", "Manufacturer Part": "STM32F103C8T6", "FootprintName": "LQFP-48"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "VDD", "net": "VCC_3V3"},
+        "2": {"number": "2", "name": "VSS", "net": "GND"},
+        "10": {"number": "10", "name": "PA0", "net": "VALVE_PWR_CTRL"},
+        "30": {"number": "30", "name": "PA9", "net": "UART1_TX_DANGLING"}
+      }
+    },
+    "q1": {
+      "props": {"Designator": "Q1", "Manufacturer Part": "AO3401A", "Description": "PMOS -30V"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "G", "net": "VALVE_PWR_CTRL"},
+        "2": {"number": "2", "name": "S", "net": "VCC_12V"},
+        "3": {"number": "3", "name": "D", "net": "VALVE_OUT"}
+      }
+    },
+    "r1": {
+      "props": {"Designator": "R1", "Value": "47R"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VALVE_OUT"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "c1": {
+      "props": {"Designator": "C1", "Value": "10uF 6.3V"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VCC_12V"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "u2": {
+      "props": {"Designator": "U2", "Manufacturer Part": "AMS1117-3.3", "FootprintName": "SOT-89"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "GND", "net": "GND"},
+        "2": {"number": "2", "name": "VOUT", "net": "VCC_3V3"},
+        "3": {"number": "3", "name": "VIN", "net": "VCC_12V"}
+      }
+    }
+  }
+}

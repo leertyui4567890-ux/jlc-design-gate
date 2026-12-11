@@ -1,0 +1,66 @@
+{
+  "projectId": "case3-stm32-rs485-fw",
+  "components": {
+    "u1": {
+      "props": {"Designator": "U1", "Manufacturer Part": "STM32F103C8T6", "FootprintName": "LQFP-48"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "VDD", "net": "VCC_3V3"},
+        "2": {"number": "2", "name": "VSS", "net": "GND"},
+        "10": {"number": "10", "name": "PA0/ADC1_IN0", "net": "VBAT_ADC"},
+        "29": {"number": "29", "name": "PA8", "net": "RS485_DE"},
+        "30": {"number": "30", "name": "PA9/USART1_TX", "net": "RS485_TX"},
+        "41": {"number": "41", "name": "PB5", "net": "BUZZER_EN"}
+      }
+    },
+    "u2": {
+      "props": {"Designator": "U2", "Manufacturer Part": "MAX3485", "FootprintName": "SOIC-8"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "DI", "net": "RS485_TX"},
+        "3": {"number": "3", "name": "DE", "net": "RS485_DE"}
+      }
+    },
+    "q1": {
+      "props": {"Designator": "Q1", "Manufacturer Part": "SS8550", "Description": "PNP"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "B", "net": "BUZZER_BASE"},
+        "2": {"number": "2", "name": "E", "net": "VCC_3V3"},
+        "3": {"number": "3", "name": "C", "net": "BUZZER_OUT"}
+      }
+    },
+    "r_buzz": {
+      "props": {"Designator": "R4", "Value": "100R"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "BUZZER_OUT"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "rb": {
+      "props": {"Designator": "R1", "Value": "4.7k"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "BUZZER_EN"},
+        "2": {"number": "2", "name": "2", "net": "BUZZER_BASE"}
+      }
+    },
+    "rt": {
+      "props": {"Designator": "R2", "Value": "100k"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VBAT"},
+        "2": {"number": "2", "name": "2", "net": "VBAT_ADC"}
+      }
+    },
+    "rbot": {
+      "props": {"Designator": "R3", "Value": "10k"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VBAT_ADC"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    },
+    "cfilt": {
+      "props": {"Designator": "C1", "Value": "100nF", "Voltage Rated": "25V"},
+      "pinInfoMap": {
+        "1": {"number": "1", "name": "1", "net": "VBAT_ADC"},
+        "2": {"number": "2", "name": "2", "net": "GND"}
+      }
+    }
+  }
+}
