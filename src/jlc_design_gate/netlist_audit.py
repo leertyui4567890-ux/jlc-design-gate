@@ -23,23 +23,25 @@ from typing import Any
 from .cli_bridge import LcedaBridge
 
 SCH_EXTRACT_JS = r"""
-if (eda.dmt_Project?.waitForReady) {
-  await eda.dmt_Project.waitForReady(undefined, 30000);
-}
 let project = await eda.dmt_Project.getCurrentProjectInfo();
-if (!project) {
-  for (let i = 0; i < 15 && !project; i++) {
-    await new Promise(r => setTimeout(r, 400));
-    project = await eda.dmt_Project.getCurrentProjectInfo();
-  }
+for (let i = 0; i < 25 && !project; i++) {
+  await new Promise(r => setTimeout(r, 300));
+  project = await eda.dmt_Project.getCurrentProjectInfo();
 }
 if (!project) {
   throw new Error('No project is open in this session.');
 }
+if (eda.dmt_Project?.waitForReady) {
+  await eda.dmt_Project.waitForReady(project.uuid, 30000);
+}
 let doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 if (doc?.documentType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
+  let pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+  for (let i = 0; i < 15 && pages.length === 0; i++) {
+    await new Promise(r => setTimeout(r, 300));
+    pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+  }
   const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
-  const pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
   const targetSchUuid = boards[0]?.schematic?.uuid;
   const pageObj = (targetSchUuid && pages.find(p => p.parentSchematicUuid === targetSchUuid)) || pages[0];
   const pageUuid = pageObj?.uuid || boards[0]?.schematic?.page?.[0]?.uuid;

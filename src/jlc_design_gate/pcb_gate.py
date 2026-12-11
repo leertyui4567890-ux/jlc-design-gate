@@ -34,17 +34,15 @@ DEFAULT_PROFILE_DIR = Path(__file__).resolve().parents[2] / "datasheet_profiles"
 
 PCB_SNAPSHOT_JS = r"""
 const opts = __CLI__.args || {};
-if (eda.dmt_Project?.waitForReady) {
-  await eda.dmt_Project.waitForReady(undefined, 30000);
-}
 let project = await eda.dmt_Project.getCurrentProjectInfo();
-if (!project) {
-  for (let i = 0; i < 15 && !project; i++) {
-    await new Promise(r => setTimeout(r, 400));
-    project = await eda.dmt_Project.getCurrentProjectInfo();
-  }
+for (let i = 0; i < 25 && !project; i++) {
+  await new Promise(r => setTimeout(r, 300));
+  project = await eda.dmt_Project.getCurrentProjectInfo();
 }
 if (!project) throw new Error('No project is open in this session.');
+if (eda.dmt_Project?.waitForReady) {
+  await eda.dmt_Project.waitForReady(project.uuid, 30000);
+}
 
 let doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 if (doc?.documentType !== EDMT_EditorDocumentType.PCB) {
