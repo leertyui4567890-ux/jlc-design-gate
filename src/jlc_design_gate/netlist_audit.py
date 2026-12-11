@@ -39,7 +39,10 @@ if (!project) {
 let doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 if (doc?.documentType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
   const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
-  const pageUuid = boards[0]?.schematic?.page?.[0]?.uuid;
+  const pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+  const targetSchUuid = boards[0]?.schematic?.uuid;
+  const pageObj = (targetSchUuid && pages.find(p => p.parentSchematicUuid === targetSchUuid)) || pages[0];
+  const pageUuid = pageObj?.uuid || boards[0]?.schematic?.page?.[0]?.uuid;
   if (pageUuid) {
     const tabId = await eda.dmt_EditorControl.openDocument(pageUuid);
     if (eda.dmt_EditorControl?.waitForDocumentReady) {
