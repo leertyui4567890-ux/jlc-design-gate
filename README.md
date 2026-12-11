@@ -139,3 +139,15 @@ python -m jlc_design_gate pcb-audit `
 ## 五、开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
+
+## 原页重绘预检
+
+从现有页回读生成 before 快照，按原页名称、UUID 和图框实例 ID 填写 target。只把属于本次清理范围的对象 ID 加入 remove。以下为最小测试输入（实际使用时替换为真实回读）：
+
+```json
+{"before":{"page":{"projectId":"project","schematicUuid":"sch","pageUuid":"page","pageName":"P1","frameId":"frame"},"objects":{"frame":{"kind":"sheet"},"w1":{"kind":"wire"}},"components":{"U1":"gge1"}},"target":{"projectId":"project","schematicUuid":"sch","pageUuid":"page","pageName":"P1","frameId":"frame"},"grid":[1,0,0],"titleBox":null,"operations":[{"op":"remove","id":"w1"},{"op":"wire","points":[[1,1],[5,1]]}]}
+```
+
+运行 `jlc-design-gate sch-redraw-check --plan plan.json`。成功退出 0，拒绝退出 2。该命令仅检查计划，不执行 JS。执行器应只消费已检查的操作；裸 CLI 透传仍由调用者负责。重开后的快照与 before 同结构，传 `--after reopened.json` 再核对页、图框及器件身份。另用网表和 DRC 验证真实连通性。
+
+grid 为 [步距, 原点X, 原点Y]，单位与传入的 Source 坐标一致。titleBox 和 bbox 均为 [xmin,ymin,xmax,ymax]；按模板实测 titleBox，确无禁区时传 null。objects 的 kind 可为 sheet、wire、netLabel、component；待删除的 component 需有 componentType、pcbLinked、designator、uniqueId。components 为所有实物器件的位号到 Unique ID 映射。add/update/replace 需 designator 和最终 bbox；add/replace 需已解析的 name 和 libraryUuid；update/replace 需原 uniqueId。wire 需正交 points；netLabel/netFlag 需 net 和 bbox；noConnect 需 primitiveId 和 pinId。

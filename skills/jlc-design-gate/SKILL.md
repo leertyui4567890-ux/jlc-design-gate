@@ -33,3 +33,7 @@ Always pair LLM circuit/layout generation with deterministic `jlc_design_gate` C
    - When an embedded C firmware folder (`.h` / `.c`) is present, run:
      `PYTHONPATH=src python -m jlc_design_gate fw-check --netlist netlist.json --firmware-dir <path/to/fw> --output fw_report.json`
    - Fix any physical pin mismatch, UART `TX-to-TX` swap, BJT/MOSFET active-level inversion, ADC voltage-divider ratio mismatch, or sleep pull-conflict leakage.
+
+## 原页重绘
+
+在发送写入前执行 `sch-redraw-check --plan plan.json`；原页原地清理，保留页 UUID、原名及图框。重开后加 `--after reopened.json`；完整格式见仓库 README 的“原页重绘预检”。

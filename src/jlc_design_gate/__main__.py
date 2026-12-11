@@ -11,6 +11,7 @@ from .cli_bridge import LcedaBridge
 from .firmware_crosscheck import run_firmware_crosscheck
 from .netlist_audit import audit_jlceda_netlist, render_board_pins_header, run_live_sch_audit
 from .pcb_gate import run_live_pcb_audit
+from .redraw import check as check_redraw
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +35,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Datasheet-gated zero-collision PCB auditor, schematic electrical reviewer & firmware cross-checker for EasyEDA CLI.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+    redraw = sub.add_parser("sch-redraw-check", help="Preflight an existing-page redraw plan")
+    redraw.add_argument("--plan", required=True, type=Path)
+    redraw.add_argument("--after", type=Path, help="Optional independently re-read snapshot")
 
     p_cli = sub.add_parser("cli", help="Transparent Windows-safe proxy to `lceda-pro` / `easyeda-pro` CLI")
     p_cli.add_argument("cli_args", nargs=argparse.REMAINDER)
@@ -57,6 +61,17 @@ def main(argv: list[str] | None = None) -> int:
     p_fw.add_argument("--output", type=Path, help="Write JSON cross-check report")
 
     ns = parser.parse_args(args_list)
+    if ns.cmd == "sch-redraw-check":
+        try:
+            plan = json.loads(ns.plan.read_text(encoding="utf-8-sig"))
+            after = json.loads(ns.after.read_text(encoding="utf-8-sig")) if ns.after else None
+            if ns.after and not isinstance(after, dict):
+                raise ValueError("expected an object for the after snapshot")
+            report = check_redraw(plan, after)
+        except (OSError, ValueError) as exc:
+            report = {"passed": False, "error": str(exc)}
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report["passed"] else 2
 
     if ns.cmd == "sch-audit":
         if ns.netlist_file:
