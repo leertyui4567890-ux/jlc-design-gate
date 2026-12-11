@@ -122,6 +122,24 @@ class TestPcbGateAndAutofix(unittest.TestCase):
         self.assertEqual(rep["summary"]["silkscreen_pad_overlaps"], 1)
         self.assertEqual(len(rep["findings"]["silkscreen_fix_plan"]), 1)
 
+    def test_catches_track_to_unconnected_pad_short_and_3d_housing_overlap(self) -> None:
+        snap = self._clean_tp4056_snapshot()
+        # Add an unconnected adjacent pad B8 (`net=""`) and run VBUS_5V track diagonally right across B8!
+        snap["components"][0]["pads"].append(
+            {"id": "p_b8", "owner": "U1", "padNumber": "B8", "net": "", "layer": 1, "x": 1555, "y": 1450, "rotation": 0, "padShape": ["RECTANGLE", 16, 40, 0], "hole": None}
+        )
+        snap["lines"].append(
+            {"id": "l_short_b8", "net": "VBUS_5V", "layer": 1, "x1": 1575, "y1": 1485, "x2": 1545, "y2": 1435, "width": 10}
+        )
+        # Give C1 a large connector plastic housing `fpBodyBBox` that swallows C2!
+        snap["components"][1]["fpBodyBBox"] = {"minX": -150, "minY": -100, "maxX": 150, "maxY": 550}
+
+        rep = audit_pcb_snapshot(snap)
+        self.assertFalse(rep["signoff_passed"])
+        self.assertGreaterEqual(rep["summary"]["copper_clearance_errors"], 1)
+        self.assertTrue(any("B8(UNCONNECTED)" in e.get("pad", "") for e in rep["findings"]["copper_clearance_errors"]))
+        self.assertTrue(any(o["pair"] == ["C1", "C2"] for o in rep["findings"]["component_overlaps"]))
+
 
 if __name__ == "__main__":
     unittest.main()

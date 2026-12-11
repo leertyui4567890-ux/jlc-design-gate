@@ -70,6 +70,61 @@ for (let attempt = 0; attempt < 10; attempt++) {
   if (rawNetlist.includes('"Designator"')) break;
   await new Promise(r => setTimeout(r, 400));
 }
+
+// Extract Schematic Visual Layout (symbols, pin zones, sheet border & title block, inline wire net labels)
+let visualLayout = null;
+if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
+  const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
+  const pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()) || [];
+  const schs = (await eda.dmt_Schematic.getAllSchematicsInfo()) || [];
+  const curPage = pages.find(p => p.uuid === doc.uuid) || pages[0];
+  const curSch = schs.find(s => s.uuid === curPage?.parentSchematicUuid) || boards[0]?.schematic || schs[0];
+  if (curPage && curSch) {
+    const identity = { projectId: project.uuid, schematicName: curSch.name, pageName: curPage.name };
+    const tb = curPage.titleBlockData || {};
+    const pageWidth = Number(tb?.Width?.value || 1170);
+    const pageHeight = Number(tb?.Height?.value || 825);
+    const showTitleBlock = Boolean(curPage.showTitleBlock ?? true);
+
+    const sComps = (await eda.sch_PrimitiveComponent.getAll()) || [];
+    const visComps = [];
+    for (const sc of sComps) {
+      const des = String(sc.getState_Designator?.() || '').trim();
+      const pid = sc.getState_PrimitiveId?.();
+      if (!des || !pid) continue;
+      let pins = [];
+      let bodyBBox = null;
+      if (eda.sch_SourcePin?.getGeometry) {
+        try {
+          const gr = await eda.sch_SourcePin.getGeometry({ ...identity, primitiveId: pid });
+          if (gr?.ok) {
+            const plist = Array.isArray(gr.value) ? gr.value : (gr.value?.pins || []);
+            pins = plist.map(p => ({ num: String(p.pinNumber), name: String(p.pinName || ''), x: Number(p.x), y: Number(p.y), side: String(p.side || '') }));
+            if (plist[0]?.bodyBBox) bodyBBox = plist[0].bodyBBox;
+          }
+        } catch {}
+      }
+      visComps.push({
+        id: pid,
+        designator: des,
+        x: Number(sc.getState_X?.() || 0),
+        y: Number(sc.getState_Y?.() || 0),
+        bodyBBox,
+        pins,
+      });
+    }
+
+    const sWires = (await eda.sch_PrimitiveWire.getAll()) || [];
+    const visWires = sWires.map(w => ({
+      id: w.getState_PrimitiveId?.(),
+      net: String(w.getState_Net?.() || ''),
+      line: w.getState_Line?.() || [],
+    }));
+
+    visualLayout = { pageWidth, pageHeight, showTitleBlock, components: visComps, wires: visWires };
+  }
+}
+
 return {
   project: {
     uuid: project.uuid,
@@ -78,6 +133,7 @@ return {
   },
   schDrc,
   rawNetlist,
+  visualLayout,
 };
 """
 
@@ -153,12 +209,119 @@ def parse_resistance_ohm(text: str) -> float | None:
     return None
 
 
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float], margin: float = 0.0) -> bool:
+    return not (
+        a[2] + margin <= b[0]
+        or b[2] + margin <= a[0]
+        or a[3] + margin <= b[1]
+        or b[3] + margin <= a[1]
+    )
+
+
+def audit_schematic_visual_layout(visual_layout: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Check schematic sheet border, A4 title-block collisions, symbol overlaps, and wire-label text overlaps."""
+    if not visual_layout:
+        return []
+    findings: list[dict[str, Any]] = []
+    pw = float(visual_layout.get("pageWidth") or 1170.0)
+    ph = float(visual_layout.get("pageHeight") or 825.0)
+    show_tb = bool(visual_layout.get("showTitleBlock", True))
+    # EasyEDA A4 bottom-right title block occupies roughly X:[pw-790 .. pw], Y:[0 .. 225]
+    tb_box = (max(pw - 790.0, 360.0), 0.0, pw, 225.0)
+
+    comp_boxes: list[tuple[str, tuple[float, float, float, float], tuple[float, float, float, float]]] = []
+    for comp in visual_layout.get("components", []):
+        des = comp.get("designator") or comp.get("id")
+        bb = comp.get("bodyBBox")
+        cx, cy = float(comp.get("x") or 0.0), float(comp.get("y") or 0.0)
+        if isinstance(bb, dict):
+            bx0, by0, bx1, by1 = float(bb["minX"]), float(bb["minY"]), float(bb["maxX"]), float(bb["maxY"])
+        else:
+            bx0, by0, bx1, by1 = cx - 15.0, cy - 10.0, cx + 15.0, cy + 10.0
+        xs = [bx0, bx1, *[float(p["x"]) for p in comp.get("pins", [])]]
+        ys = [by0, by1, *[float(p["y"]) for p in comp.get("pins", [])]]
+        full_box = (min(xs), min(ys), max(xs), max(ys))
+        body_box = (bx0, by0, bx1, by1)
+        comp_boxes.append((des, body_box, full_box))
+
+        if full_box[0] < 20.0 or full_box[1] < 20.0 or full_box[2] > pw - 20.0 or full_box[3] > ph - 20.0:
+            findings.append({
+                "severity": "P1_MAJOR",
+                "rule": "SCH_OUT_OF_SHEET_BOUNDS",
+                "target": des,
+                "message": f"Schematic symbol `{des}` ({full_box}) extends outside sheet safe border [20..{pw-20:.0f}, 20..{ph-20:.0f}].",
+            })
+        elif show_tb and _boxes_overlap(full_box, tb_box, margin=5.0):
+            findings.append({
+                "severity": "P1_MAJOR",
+                "rule": "SCH_TITLE_BLOCK_COLLISION",
+                "target": des,
+                "message": f"Schematic symbol `{des}` ({full_box}) overlaps the bottom-right sheet Title Block {tb_box}!",
+            })
+
+    # Pairwise symbol collision check
+    for i in range(len(comp_boxes)):
+        da, _, fa = comp_boxes[i]
+        for j in range(i + 1, len(comp_boxes)):
+            db, _, fb = comp_boxes[j]
+            if _boxes_overlap(fa, fb, margin=6.0):
+                findings.append({
+                    "severity": "P0_BLOCKER",
+                    "rule": "SCH_SYMBOL_OVERLAP",
+                    "target": f"{da}<->{db}",
+                    "message": f"Schematic symbols `{da}` and `{db}` overlap or touch ({fa} vs {fb}).",
+                })
+
+    # Inline wire net-name text overlap against component bodies & pin-number zones!
+    for w in visual_layout.get("wires", []):
+        net = (w.get("net") or "").strip()
+        pts = w.get("line") or []
+        if not net or len(pts) < 2:
+            continue
+        # Normalize flat `[x1, y1, x2, y2]` or nested `[[x1, y1], [x2, y2]]`
+        norm_pts: list[tuple[float, float]] = []
+        if isinstance(pts[0], (list, tuple)):
+            norm_pts = [(float(p[0]), float(p[1])) for p in pts if len(p) >= 2]
+        else:
+            nums = [float(v) for v in pts if isinstance(v, (int, float))]
+            norm_pts = [(nums[k], nums[k + 1]) for k in range(0, len(nums) - 1, 2)]
+        if len(norm_pts) < 2:
+            continue
+
+        # EasyEDA places wire group net name near the midpoint of the first/center segment extending right (or up if vertical)
+        (x1, y1), (x2, y2) = norm_pts[0], norm_pts[1]
+        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        text_len = max(len(net) * 6.8, 16.0)
+        if abs(x2 - x1) >= abs(y2 - y1):
+            label_box = (mx, my + 1.0, mx + text_len, my + 10.0)
+        else:
+            label_box = (mx - 10.0, my, mx - 1.0, my + text_len)
+
+        for des, body_box, full_box in comp_boxes:
+            # Shrink full_box by 2 units at the pin tip so touching the pin endpoint itself isn't flagged unless text crosses into pin-number zone or body!
+            pin_zone = (full_box[0] + 2.0, full_box[1] + 2.0, full_box[2] - 2.0, full_box[3] - 2.0)
+            if _boxes_overlap(label_box, body_box) or _boxes_overlap(label_box, pin_zone):
+                findings.append({
+                    "severity": "P1_MAJOR",
+                    "rule": "SCH_WIRE_LABEL_OVERLAP",
+                    "target": f"{net}@{des}",
+                    "message": (
+                        f"Inline wire net label `{net}` at ({mx:.0f},{my:.0f}) overlaps `{des}` pin numbers or symbol body! "
+                        "Use Power/Ground flags, direct wires without inline `net`, or longer horizontal stubs with outer net labels."
+                    ),
+                })
+                break
+
+    return findings
+
+
 def audit_jlceda_netlist(
     jlceda_netlist: dict[str, Any],
     project_meta: dict[str, Any] | None = None,
     rail_overrides: dict[str, float] | None = None,
     ldo_loads_ma: dict[str, float] | None = None,
     ambient_c: float = 40.0,
+    visual_layout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Parse JLCEDA JSON netlist and run structural + quantitative electrical checks."""
     comps_raw = jlceda_netlist.get("components") or {}
@@ -395,6 +558,8 @@ def audit_jlceda_netlist(
                     ),
                 })
 
+    findings.extend(audit_schematic_visual_layout(visual_layout))
+
     blockers = sum(1 for f in findings if f["severity"] == "P0_BLOCKER")
     majors = sum(1 for f in findings if f["severity"] == "P1_MAJOR")
 
@@ -451,8 +616,23 @@ def run_live_sch_audit(
     res = bridge.invoke_js(session_id, SCH_EXTRACT_JS)
     raw_str = res.get("rawNetlist") or "{}"
     nl_obj = json.loads(raw_str) if raw_str.strip().startswith("{") else {}
-    report = audit_jlceda_netlist(nl_obj, project_meta=res.get("project"))
-    report["summary"]["sch_drc"] = res.get("schDrc")
+    report = audit_jlceda_netlist(nl_obj, project_meta=res.get("project"), visual_layout=res.get("visualLayout"))
+    sch_drc = res.get("schDrc")
+    if isinstance(sch_drc, list):
+        for item in sch_drc:
+            if isinstance(item, dict) and item.get("rule") == "NETOBJECTONGRID":
+                report["findings"].append({
+                    "severity": "P1_MAJOR",
+                    "rule": "SCH_OFF_GRID_OBJECT",
+                    "target": str(item.get("primitives", "")),
+                    "message": f"Schematic object is off the 10-mil standard grid (`NETOBJECTONGRID`): {item.get('primitives')}",
+                })
+        blockers = sum(1 for f in report["findings"] if f["severity"] == "P0_BLOCKER")
+        majors = sum(1 for f in report["findings"] if f["severity"] == "P1_MAJOR")
+        report["summary"]["p0_blockers"] = blockers
+        report["summary"]["p1_majors"] = majors
+        report["passed"] = blockers == 0 and majors == 0
+    report["summary"]["sch_drc"] = sch_drc
     if output_json:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -114,6 +114,26 @@ class TestNetlistElectricalAudit(unittest.TestCase):
         self.assertIn("PMOS_HIGHSIDE_3V3_DIRECT_DRIVE", rules)
         self.assertIn("LDO_THERMAL_OVERBUDGET", rules)
 
+    def test_catches_schematic_title_block_and_wire_label_overlaps(self) -> None:
+        netlist = {"projectId": "vis-demo", "components": {}}
+        vis = {
+            "pageWidth": 1170,
+            "pageHeight": 825,
+            "showTitleBlock": True,
+            "components": [
+                {"id": "c_tb", "designator": "J1", "x": 480, "y": 130, "bodyBBox": {"minX": 455, "minY": 110, "maxX": 505, "maxY": 150}, "pins": []},
+                {"id": "c_usb", "designator": "USB1", "x": 200, "y": 560, "bodyBBox": {"minX": 175, "minY": 495, "maxX": 225, "maxY": 625}, "pins": [{"num": "A5", "name": "CC1", "x": 165, "y": 585, "side": "left"}]},
+            ],
+            "wires": [
+                {"id": "w1", "net": "USB_CC1", "line": [[165, 585], [140, 585]]},
+            ],
+        }
+        report = audit_jlceda_netlist(netlist, visual_layout=vis)
+        self.assertFalse(report["passed"])
+        rules = {f["rule"] for f in report["findings"]}
+        self.assertIn("SCH_TITLE_BLOCK_COLLISION", rules)
+        self.assertIn("SCH_WIRE_LABEL_OVERLAP", rules)
+
 
 if __name__ == "__main__":
     unittest.main()

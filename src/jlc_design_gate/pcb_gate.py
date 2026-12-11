@@ -83,6 +83,7 @@ const serPad = (p, owner = null) => ({
 const rawComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
 const components = [];
 const ownedPadIds = new Set();
+const fpGeomCache = {};
 
 for (const c of rawComps) {
   const cid = safe(c, 'getState_PrimitiveId');
@@ -98,6 +99,19 @@ for (const c of rawComps) {
     if (sp.id) ownedPadIds.add(sp.id);
     return sp;
   });
+  let fpBodyBBox = null;
+  const fpObj = safe(c, 'getState_Footprint');
+  if (fpObj?.uuid && eda.lib_Footprint?.getGeometry) {
+    if (!(fpObj.uuid in fpGeomCache)) {
+      let g = null;
+      try { g = await eda.lib_Footprint.getGeometry(fpObj.uuid, fpObj.libraryUuid || 'project'); } catch {}
+      if (!g) {
+        try { g = await eda.lib_Footprint.getGeometry(fpObj.uuid, 'project'); } catch {}
+      }
+      fpGeomCache[fpObj.uuid] = g?.bodyBBox || g?.fullBBox || null;
+    }
+    fpBodyBBox = fpGeomCache[fpObj.uuid];
+  }
   const otherProp = safe(c, 'getState_OtherProperty') || {};
   components.push({
     id: cid,
@@ -109,6 +123,7 @@ for (const c of rawComps) {
     y: Number(safe(c, 'getState_Y') ?? 0),
     rotation: Number(safe(c, 'getState_Rotation') ?? 0),
     locked: Boolean(safe(c, 'getState_PrimitiveLock')),
+    fpBodyBBox,
     pads: padsData,
   });
 }
@@ -157,6 +172,7 @@ let strings = [];
 if (eda.pcb_PrimitiveString?.getAll) {
   strings = ((await eda.pcb_PrimitiveString.getAll()) || []).map(s => ({
     id: safe(s, 'getState_PrimitiveId'),
+    kind: 'string',
     text: String(safe(s, 'getState_Text') ?? ''),
     layer: safe(s, 'getState_Layer'),
     x: Number(safe(s, 'getState_X') ?? 0),
@@ -166,8 +182,35 @@ if (eda.pcb_PrimitiveString?.getAll) {
     rotation: Number(safe(s, 'getState_Rotation') ?? 0),
   }));
 }
+if (eda.pcb_PrimitiveAttribute?.getAllPrimitiveId) {
+  const attrIds = (await eda.pcb_PrimitiveAttribute.getAllPrimitiveId()) || [];
+  if (attrIds.length > 0) {
+    const attrs = (await eda.pcb_PrimitiveAttribute.get(attrIds)) || [];
+    const attrArr = Array.isArray(attrs) ? attrs : [attrs];
+    for (const a of attrArr) {
+      if (!a || !safe(a, 'getState_ValueVisible')) continue;
+      const val = String(safe(a, 'getState_Value') ?? '').trim();
+      if (!val) continue;
+      strings.push({
+        id: safe(a, 'getState_PrimitiveId'),
+        kind: 'attribute',
+        text: val,
+        layer: safe(a, 'getState_Layer'),
+        x: Number(safe(a, 'getState_X') ?? 0),
+        y: Number(safe(a, 'getState_Y') ?? 0),
+        fontSize: Number(safe(a, 'getState_FontSize') ?? 32),
+        lineWidth: Number(safe(a, 'getState_LineWidth') ?? 5),
+        rotation: Number(safe(a, 'getState_Rotation') ?? 0),
+      });
+    }
+  }
+}
 
-const drcPassed = await eda.pcb_Drc.check(true, false, true);
+// CRITICAL: pcb_Drc.check(true, false, true) returns an Array of violation groups (empty array = passed)!
+// Boolean([]) and Boolean([err]) are BOTH true in JS, so check length === 0!
+const drcRaw = await eda.pcb_Drc.check(true, false, true);
+const drcViolations = Array.isArray(drcRaw) ? drcRaw : [];
+const drcPassed = Array.isArray(drcRaw) ? drcRaw.length === 0 : Boolean(drcRaw);
 let ratlines = [];
 try {
   const rl = await eda.pcb_Document.getRatlines();
@@ -176,7 +219,8 @@ try {
 
 return {
   project: { uuid: project.uuid, name: project.name, friendlyName: project.friendlyName },
-  drcPassed: Boolean(drcPassed),
+  drcPassed,
+  drcViolations,
   ratlineCount: Array.isArray(ratlines) ? ratlines.length : 0,
   ratlines: Array.isArray(ratlines) ? ratlines.slice(0, 50) : [],
   pourCount: pours.length,
@@ -193,11 +237,20 @@ APPLY_SILK_FIXES_JS = r"""
 const moves = (__CLI__.args || {}).moves || [];
 let applied = 0;
 for (const m of moves) {
-  const s = await eda.pcb_PrimitiveString.get(m.id);
-  if (s) {
-    const as = s.toAsync();
+  let obj = null;
+  if (m.kind === 'attribute' && eda.pcb_PrimitiveAttribute?.get) {
+    obj = await eda.pcb_PrimitiveAttribute.get(m.id);
+  } else if (eda.pcb_PrimitiveString?.get) {
+    obj = await eda.pcb_PrimitiveString.get(m.id);
+  }
+  if (!obj && eda.pcb_PrimitiveAttribute?.get) {
+    obj = await eda.pcb_PrimitiveAttribute.get(m.id);
+  }
+  if (obj) {
+    const as = obj.toAsync();
     as.setState_X(m.x);
     as.setState_Y(m.y);
+    if (typeof as.setState_Rotation === 'function') as.setState_Rotation(0);
     await as.done();
     applied++;
   }
@@ -262,6 +315,171 @@ def pad_sides(layer_id: Any) -> set[str]:
     if layer_id == LAYER_MULTI:
         return {"TOP", "BOTTOM"}
     return set()
+
+
+def transform_local_bbox_mil(
+    fp_bbox: dict[str, Any],
+    cx: float,
+    cy: float,
+    rotation_deg: float,
+    is_bottom: bool = False,
+) -> tuple[float, float, float, float]:
+    """Transform footprint-local `bodyBBox` (`minX, minY, maxX, maxY`) to world PCB mil bbox."""
+    x0, y0 = float(fp_bbox["minX"]), float(fp_bbox["minY"])
+    x1, y1 = float(fp_bbox["maxX"]), float(fp_bbox["maxY"])
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    rad = math.radians(rotation_deg % 360.0)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    wx_list: list[float] = []
+    wy_list: list[float] = []
+    for lx, ly in corners:
+        if is_bottom:
+            lx = -lx
+        rx = lx * cos_a - ly * sin_a
+        ry = lx * sin_a + ly * cos_a
+        wx_list.append(cx + rx)
+        wy_list.append(cy + ry)
+    return (min(wx_list), min(wy_list), max(wx_list), max(wy_list))
+
+
+def point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-9:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def _segments_intersect(ax1: float, ay1: float, ax2: float, ay2: float, bx1: float, by1: float, bx2: float, by2: float) -> bool:
+    def ccw(px1: float, py1: float, px2: float, py2: float, px3: float, py3: float) -> float:
+        return (px2 - px1) * (py3 - py1) - (py2 - py1) * (px3 - px1)
+
+    d1 = ccw(ax1, ay1, ax2, ay2, bx1, by1)
+    d2 = ccw(ax1, ay1, ax2, ay2, bx2, by2)
+    d3 = ccw(bx1, by1, bx2, by2, ax1, ay1)
+    d4 = ccw(bx1, by1, bx2, by2, ax2, ay2)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return True
+    return False
+
+
+def segment_to_segment_dist(ax1: float, ay1: float, ax2: float, ay2: float, bx1: float, by1: float, bx2: float, by2: float) -> float:
+    if _segments_intersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+        return 0.0
+    return min(
+        point_to_segment_dist(ax1, ay1, bx1, by1, bx2, by2),
+        point_to_segment_dist(ax2, ay2, bx1, by1, bx2, by2),
+        point_to_segment_dist(bx1, by1, ax1, ay1, ax2, ay2),
+        point_to_segment_dist(bx2, by2, ax1, ay1, ax2, ay2),
+    )
+
+
+def segment_to_rect_dist(x1: float, y1: float, x2: float, y2: float, rect: tuple[float, float, float, float]) -> float:
+    rx0, ry0, rx1, ry1 = rect
+    if (rx0 <= x1 <= rx1 and ry0 <= y1 <= ry1) or (rx0 <= x2 <= rx1 and ry0 <= y2 <= ry1):
+        return 0.0
+    edges = [
+        (rx0, ry0, rx1, ry0),
+        (rx1, ry0, rx1, ry1),
+        (rx1, ry1, rx0, ry1),
+        (rx0, ry1, rx0, ry0),
+    ]
+    return min(segment_to_segment_dist(x1, y1, x2, y2, ex1, ey1, ex2, ey2) for ex1, ey1, ex2, ey2 in edges)
+
+
+def audit_copper_clearances(
+    copper_lines: list[dict[str, Any]],
+    all_pads: list[dict[str, Any]],
+    vias: list[dict[str, Any]],
+    min_clearance_mil: float = 5.8,
+) -> list[dict[str, Any]]:
+    """Verify exact copper-to-copper spacing for Track-to-Pad (incl. unconnected pads!), Track-to-Track & Track-to-Via."""
+    violations: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for idx, ln in enumerate(copper_lines):
+        llayer = ln.get("layer")
+        if llayer not in (LAYER_TOP, LAYER_BOTTOM):
+            continue
+        lside = "TOP" if llayer == LAYER_TOP else "BOTTOM"
+        lnet = (ln.get("net") or "").strip()
+        half_w = max(float(ln.get("width") or 6.0) / 2.0, 1.0)
+        x1, y1, x2, y2 = float(ln["x1"]), float(ln["y1"]), float(ln["x2"]), float(ln["y2"])
+
+        # 1. Track vs Foreign / Unconnected (`net == ""`) Pad (catches USB_CC1 touching USB1.B8!)
+        for p in all_pads:
+            if lside not in pad_sides(p.get("layer")):
+                continue
+            pnet = (p.get("net") or "").strip()
+            if lnet and pnet and lnet == pnet:
+                continue
+            gap_mil = segment_to_rect_dist(x1, y1, x2, y2, p["_bbox"]) - half_w
+            if gap_mil < min_clearance_mil:
+                pad_tag = f"{p.get('owner') or 'FREE'}.{p.get('padNumber')}({pnet or 'UNCONNECTED'})"
+                dedup = ("TRACK_TO_PAD", lnet or "NO_NET", pad_tag)
+                if dedup not in seen_keys:
+                    seen_keys.add(dedup)
+                    violations.append({
+                        "severity": "CRITICAL",
+                        "type": "TRACK_TO_PAD_SHORT" if gap_mil <= 0.0 else "TRACK_TO_PAD_CLEARANCE",
+                        "track_net": lnet,
+                        "layer": lside,
+                        "pad": pad_tag,
+                        "gap_mil": round(gap_mil, 2),
+                        "gap_mm": round(gap_mil * MIL_TO_MM, 3),
+                    })
+
+        # 2. Track vs Foreign Via
+        for v in vias:
+            vnet = (v.get("net") or "").strip()
+            if lnet and vnet and lnet == vnet:
+                continue
+            vr = max(float(v.get("diameter") or 24.0) / 2.0, 4.0)
+            gap_mil = point_to_segment_dist(float(v["x"]), float(v["y"]), x1, y1, x2, y2) - vr - half_w
+            if gap_mil < min_clearance_mil:
+                vtag = f"VIA({vnet or 'NO_NET'}@{v['x']:.0f},{v['y']:.0f})"
+                dedup = ("TRACK_TO_VIA", lnet or "NO_NET", vtag)
+                if dedup not in seen_keys:
+                    seen_keys.add(dedup)
+                    violations.append({
+                        "severity": "CRITICAL",
+                        "type": "TRACK_TO_VIA_SHORT" if gap_mil <= 0.0 else "TRACK_TO_VIA_CLEARANCE",
+                        "track_net": lnet,
+                        "layer": lside,
+                        "via": vtag,
+                        "gap_mil": round(gap_mil, 2),
+                        "gap_mm": round(gap_mil * MIL_TO_MM, 3),
+                    })
+
+        # 3. Track vs Foreign Track on same layer
+        for j in range(idx + 1, len(copper_lines)):
+            ln2 = copper_lines[j]
+            if ln2.get("layer") != llayer:
+                continue
+            lnet2 = (ln2.get("net") or "").strip()
+            if lnet and lnet2 and lnet == lnet2:
+                continue
+            half_w2 = max(float(ln2.get("width") or 6.0) / 2.0, 1.0)
+            gap_mil = segment_to_segment_dist(
+                x1, y1, x2, y2,
+                float(ln2["x1"]), float(ln2["y1"]), float(ln2["x2"]), float(ln2["y2"]),
+            ) - half_w - half_w2
+            if gap_mil < min_clearance_mil:
+                pair = tuple(sorted([lnet or "NO_NET", lnet2 or "NO_NET"]))
+                dedup = ("TRACK_TO_TRACK", pair[0], f"{pair[1]}@{lside}")
+                if dedup not in seen_keys:
+                    seen_keys.add(dedup)
+                    violations.append({
+                        "severity": "CRITICAL",
+                        "type": "TRACK_TO_TRACK_SHORT" if gap_mil <= 0.0 else "TRACK_TO_TRACK_CLEARANCE",
+                        "nets": list(pair),
+                        "layer": lside,
+                        "gap_mil": round(gap_mil, 2),
+                        "gap_mm": round(gap_mil * MIL_TO_MM, 3),
+                    })
+
+    return violations
 
 
 def string_bbox_mil(st: dict[str, Any], x_override: float | None = None, y_override: float | None = None) -> tuple[float, float, float, float]:
@@ -391,15 +609,29 @@ def evaluate_datasheet_gates(
 def plan_silkscreen_fixes(
     strings: list[dict[str, Any]],
     all_pads: list[dict[str, Any]],
+    vias: list[dict[str, Any]],
     outline_bbox: tuple[float, float, float, float] | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Detect silkscreen-over-pad overlaps and compute bounded 8-direction collision-free moves."""
+    """Detect silkscreen-over-pad and silkscreen-over-via overlaps and compute collision-free moves."""
     overlaps: list[dict[str, Any]] = []
     planned_moves: list[dict[str, Any]] = []
     placed_text_boxes: list[tuple[str, str, tuple[float, float, float, float]]] = []
 
+    via_boxes = [
+        (
+            f"VIA({v.get('net') or ''}@{v['x']:.0f},{v['y']:.0f})",
+            (
+                float(v["x"]) - float(v.get("diameter") or 24.0) / 2.0,
+                float(v["y"]) - float(v.get("diameter") or 24.0) / 2.0,
+                float(v["x"]) + float(v.get("diameter") or 24.0) / 2.0,
+                float(v["y"]) + float(v.get("diameter") or 24.0) / 2.0,
+            ),
+        )
+        for v in vias
+    ]
+
     directions = [(0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)]
-    radii_mil = [30.0, 50.0, 75.0, 105.0, 140.0]
+    radii_mil = [30.0, 50.0, 75.0, 105.0, 140.0, 180.0]
 
     for st in strings:
         slayer = st.get("layer")
@@ -415,7 +647,8 @@ def plan_silkscreen_fixes(
             (p for p in all_pads if side in pad_sides(p.get("layer")) and bboxes_gap_mil(sbbox, p["_bbox"]) < 2.0),
             None,
         )
-        if not hit_pad:
+        hit_via = None if hit_pad else next((vtag for vtag, vbox in via_boxes if bboxes_gap_mil(sbbox, vbox) < 2.0), None)
+        if not hit_pad and not hit_via:
             placed_text_boxes.append((st.get("id") or "", side, sbbox))
             continue
 
@@ -423,10 +656,10 @@ def plan_silkscreen_fixes(
             "text_id": st.get("id"),
             "text": txt,
             "side": side,
-            "pad": f"{hit_pad.get('owner') or 'FREE'}.{hit_pad.get('padNumber')}",
+            "obstacle": f"{hit_pad.get('owner') or 'FREE'}.{hit_pad.get('padNumber')}" if hit_pad else hit_via,
         })
 
-        # Search bounded 8-direction candidate positions
+        # Search bounded 8-direction candidate positions clear of pads, vias, and other labels
         found_move = None
         for r in radii_mil:
             for dx_u, dy_u in directions:
@@ -439,9 +672,11 @@ def plan_silkscreen_fixes(
                         continue
                 if any(side in pad_sides(p.get("layer")) and bboxes_gap_mil(cand_box, p["_bbox"]) < 6.0 for p in all_pads):
                     continue
+                if any(bboxes_gap_mil(cand_box, vbox) < 6.0 for _, vbox in via_boxes):
+                    continue
                 if any(tside == side and bboxes_gap_mil(cand_box, tbox) < 4.0 for _, tside, tbox in placed_text_boxes):
                     continue
-                found_move = {"id": st.get("id"), "text": txt, "from": [st["x"], st["y"]], "x": nx, "y": ny}
+                found_move = {"id": st.get("id"), "kind": st.get("kind", "string"), "text": txt, "from": [st["x"], st["y"]], "x": nx, "y": ny}
                 placed_text_boxes.append((st.get("id") or "", side, cand_box))
                 break
             if found_move:
@@ -470,30 +705,39 @@ def audit_pcb_snapshot(
     for comp in snapshot.get("components", []):
         des = comp.get("designator") or comp.get("id")
         side = "BOTTOM" if comp.get("layer") == LAYER_BOTTOM else "TOP"
+        cx, cy = float(comp["x"]), float(comp["y"])
+        rot = float(comp.get("rotation") or 0.0)
         pads = comp.get("pads", [])
-        if pads:
-            px0, py0, px1, py1 = [], [], [], []
-            for p in pads:
-                bx0, by0, bx1, by1, wr, hr = parse_pad_bbox_mil(p)
-                p["_bbox"] = (bx0, by0, bx1, by1)
-                p["_size"] = (wr, hr)
-                all_pads.append(p)
-                px0.append(bx0)
-                py0.append(by0)
-                px1.append(bx1)
-                py1.append(by1)
+        px0, py0, px1, py1 = [], [], [], []
+        for p in pads:
+            bx0, by0, bx1, by1, wr, hr = parse_pad_bbox_mil(p)
+            p["_bbox"] = (bx0, by0, bx1, by1)
+            p["_size"] = (wr, hr)
+            all_pads.append(p)
+            px0.append(bx0)
+            py0.append(by0)
+            px1.append(bx1)
+            py1.append(by1)
+
+        fp_bb = comp.get("fpBodyBBox")
+        if isinstance(fp_bb, dict) and all(k in fp_bb for k in ("minX", "minY", "maxX", "maxY")):
+            fx0, fy0, fx1, fy1 = transform_local_bbox_mil(fp_bb, cx, cy, rot, is_bottom=(side == "BOTTOM"))
+            if px0:
+                env_bbox = (min(fx0, *px0), min(fy0, *py0), max(fx1, *px1), max(fy1, *py1))
+            else:
+                env_bbox = (fx0, fy0, fx1, fy1)
+        elif px0:
             env_bbox = (min(px0) - body_margin_mil, min(py0) - body_margin_mil, max(px1) + body_margin_mil, max(py1) + body_margin_mil)
         else:
-            cx, cy = float(comp["x"]), float(comp["y"])
             env_bbox = (cx - 20.0, cy - 20.0, cx + 20.0, cy + 20.0)
         comp_envelopes.append({
             "designator": des,
             "name": comp.get("name", ""),
             "mpn": comp.get("mpn", ""),
             "side": side,
-            "x_mm": round(float(comp["x"]) * MIL_TO_MM, 3),
-            "y_mm": round(float(comp["y"]) * MIL_TO_MM, 3),
-            "rotation": comp.get("rotation", 0),
+            "x_mm": round(cx * MIL_TO_MM, 3),
+            "y_mm": round(cy * MIL_TO_MM, 3),
+            "rotation": rot,
             "bbox_mil": env_bbox,
             "pads": pads,
         })
@@ -615,19 +859,30 @@ def audit_pcb_snapshot(
                     "pad": f"{p.get('owner') or 'FREE'}.{p.get('padNumber')}",
                 })
 
-    # 5. Silkscreen Overlap Gate & Auto-Fix Plan
-    silk_overlaps, silk_fix_plan = plan_silkscreen_fixes(snapshot.get("strings", []), all_pads, outline_bbox)
+    # 5. Exact Copper Track-to-Pad / Track-to-Via / Track-to-Track Clearance Gate
+    copper_clearance_errors = audit_copper_clearances(copper_lines, all_pads, snapshot.get("vias", []))
 
-    # 6. IC Datasheet Placement Gate
+    # 6. Silkscreen Overlap Gate & Auto-Fix Plan (against both pads & vias)
+    silk_overlaps, silk_fix_plan = plan_silkscreen_fixes(
+        snapshot.get("strings", []),
+        all_pads,
+        snapshot.get("vias", []),
+        outline_bbox,
+    )
+
+    # 7. IC Datasheet Placement Gate
     profiles = load_datasheet_profiles(profile_dir)
     datasheet_gate = evaluate_datasheet_gates(snapshot.get("components", []), snapshot.get("vias", []), profiles)
 
+    raw_drc_groups = snapshot.get("drcViolations") or []
     critical_overlaps = [c for c in component_overlaps if c["severity"] == "CRITICAL"]
     acute_errors = [a for a in angle_findings if a["severity"] == "ERROR"]
+    native_drc_ok = bool(snapshot.get("drcPassed")) and len(raw_drc_groups) == 0
     signoff_passed = (
-        bool(snapshot.get("drcPassed"))
+        native_drc_ok
         and int(snapshot.get("ratlineCount", 0)) == 0
         and len(critical_overlaps) == 0
+        and len(copper_clearance_errors) == 0
         and len(via_in_pad_findings) == 0
         and len(acute_errors) == 0
         and datasheet_gate["gate_passed"]
@@ -638,7 +893,8 @@ def audit_pcb_snapshot(
         "signoff_passed": signoff_passed,
         "datasheet_gate": datasheet_gate,
         "summary": {
-            "native_drc_passed": bool(snapshot.get("drcPassed")),
+            "native_drc_passed": native_drc_ok,
+            "native_drc_group_count": len(raw_drc_groups),
             "ratline_count": int(snapshot.get("ratlineCount", 0)),
             "datasheet_gate_passed": datasheet_gate["gate_passed"],
             "datasheet_score_pct": datasheet_gate["score_pct"],
@@ -648,6 +904,7 @@ def audit_pcb_snapshot(
             "pour_count": int(snapshot.get("pourCount", 0)),
             "critical_component_overlaps": len(critical_overlaps),
             "courtyard_warnings": len(component_overlaps) - len(critical_overlaps),
+            "copper_clearance_errors": len(copper_clearance_errors),
             "outline_violations": len(outline_violations),
             "acute_angle_errors": len(acute_errors),
             "orthogonal_90_warnings": len(angle_findings) - len(acute_errors),
@@ -660,7 +917,9 @@ def audit_pcb_snapshot(
             ),
         },
         "findings": {
+            "native_drc_violations": raw_drc_groups,
             "component_overlaps": component_overlaps,
+            "copper_clearance_errors": copper_clearance_errors,
             "outline_violations": outline_violations,
             "angle_findings": angle_findings,
             "via_in_smd_pad": via_in_pad_findings,
