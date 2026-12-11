@@ -59,7 +59,12 @@ if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Drc?
     schDrc = null;
   }
 }
-const rawNetlist = await eda.sch_Netlist.getNetlist('JLCEDA');
+let rawNetlist = '';
+for (let attempt = 0; attempt < 10; attempt++) {
+  rawNetlist = (await eda.sch_Netlist.getNetlist('JLCEDA')) || '';
+  if (rawNetlist.includes('"Designator"')) break;
+  await new Promise(r => setTimeout(r, 400));
+}
 return {
   project: {
     uuid: project.uuid,
