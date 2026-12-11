@@ -1,0 +1,423 @@
+"""Schematic Netlist Extractor & Quantitative Electrical Auditor for EasyEDA (嘉立创EDA专业版).
+
+Capabilities:
+1. Extracts live schematic pin-level netlist via `SCH_Netlist.getNetlist('JLCEDA')` after flushing
+   `SCH_Document.waitForAllDocsConsistent`.
+2. Structural ERC checks: duplicate designators, single-pin nets (net-label typos), unconnected pins.
+3. Quantitative Hardware Design Checks:
+   - Power-rail voltage inference & MLCC capacitor voltage derating (<= 70% rated voltage);
+   - High-side P-MOSFET (`>= 5V` source rail) driven directly by `3.3V` MCU GPIO (`Vgs_off` latch-on trap);
+   - USB Type-C `CC1`/`CC2` independent `5.1 kOhm` pull-down resistor verification;
+   - LDO thermal junction temperature budget (`Tj = Ta + (Vin - Vout) * Iload * RthetaJA <= 105 C`).
+4. Exports unified `netlist.json` and optional `board_pins.h` C header manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from .cli_bridge import LcedaBridge
+
+SCH_EXTRACT_JS = r"""
+const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Document?.waitForAllDocsConsistent) {
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+}
+const project = await eda.dmt_Project.getCurrentProjectInfo();
+if (!project) {
+  throw new Error('No project is open in this session.');
+}
+let schDrc = null;
+if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Drc?.check) {
+  try {
+    schDrc = await eda.sch_Drc.check(true, false, true);
+  } catch {
+    schDrc = null;
+  }
+}
+const rawNetlist = await eda.sch_Netlist.getNetlist('JLCEDA');
+return {
+  project: {
+    uuid: project.uuid,
+    name: project.name,
+    friendlyName: project.friendlyName,
+  },
+  schDrc,
+  rawNetlist,
+};
+"""
+
+PACKAGE_RTHETA_JA: dict[str, float] = {
+    "SOT-23": 200.0,
+    "SOT-89": 110.0,
+    "SOT-223": 65.0,
+    "ESOP-8": 55.0,
+    "SOP-8": 115.0,
+    "TO-252": 45.0,
+}
+
+PMOS_KEYWORDS = ("PMOS", "P-CHANNEL", "AO3401", "SI2301", "CJ3401", "CJ2301", "DMP20", "IRLML640")
+MCU_KEYWORDS = ("STM32", "GD32", "ESP32", "CH32", "NRF52", "FR30", "AT32", "APM32", "RP2040")
+LDO_KEYWORDS = ("AMS1117", "AP7361", "ME6211", "XC6206", "HT7333", "RT9013", "TLV1117", "LDL1117", "MIC5205")
+
+
+def infer_rail_voltage(net_name: str, overrides: dict[str, float] | None = None) -> float | None:
+    if overrides and net_name in overrides:
+        return overrides[net_name]
+    u = net_name.upper()
+    if u in ("GND", "AGND", "PGND", "DGND", "VSS"):
+        return 0.0
+    if "VBUS" in u or u in ("5V", "+5V", "VCC_5V", "VDD_5V", "5V0"):
+        return 5.0
+    if "3V3" in u or "3.3V" in u or u in ("VCC_3V3", "VDD_3V3", "+3V3"):
+        return 3.3
+    if "VBAT" in u or "LI_ION" in u or u in ("BAT+", "BAT"):
+        return 4.2
+    m_v = re.search(r"(?:^|[_+])(\d+)V(\d)?(?:$|_)", u)
+    if m_v:
+        whole = float(m_v.group(1))
+        frac = float(f"0.{m_v.group(2)}") if m_v.group(2) else 0.0
+        return whole + frac
+    return None
+
+
+def parse_voltage_rating_v(props: dict[str, Any]) -> float | None:
+    for key in ("Voltage Rated", "Rated Voltage", "Voltage - Rated", "Voltage Rating", "Value", "Description"):
+        txt = str(props.get(key) or "")
+        m = re.search(r"(\d+(?:\.\d+)?)\s*V(?:DC|\b)", txt, re.IGNORECASE)
+        if m:
+            val = float(m.group(1))
+            if 1.0 <= val <= 2000.0:
+                return val
+    return None
+
+
+def parse_resistance_ohm(text: str) -> float | None:
+    s = text.strip().upper().replace("Ω", "").replace("OHM", "").strip()
+    m_rk = re.fullmatch(r"(\d+)([RKM])(\d+)", s)
+    if m_rk:
+        mult = {"R": 1.0, "K": 1e3, "M": 1e6}[m_rk.group(2)]
+        return (float(m_rk.group(1)) + float(f"0.{m_rk.group(3)}")) * mult
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([KMR]?)(?:$|\s)", s)
+    if m:
+        num = float(m.group(1))
+        unit = m.group(2)
+        if unit == "K":
+            return num * 1e3
+        if unit == "M":
+            return num * 1e6
+        return num
+    return None
+
+
+def audit_jlceda_netlist(
+    jlceda_netlist: dict[str, Any],
+    project_meta: dict[str, Any] | None = None,
+    rail_overrides: dict[str, float] | None = None,
+    ldo_loads_ma: dict[str, float] | None = None,
+    ambient_c: float = 40.0,
+) -> dict[str, Any]:
+    """Parse JLCEDA JSON netlist and run structural + quantitative electrical checks."""
+    comps_raw = jlceda_netlist.get("components") or {}
+    comp_items = comps_raw.values() if isinstance(comps_raw, dict) else comps_raw
+
+    components: list[dict[str, Any]] = []
+    nets: dict[str, list[dict[str, str]]] = defaultdict(list)
+    des_counts: dict[str, int] = defaultdict(int)
+    unconnected_pins: list[str] = []
+
+    for c in comp_items:
+        if not isinstance(c, dict):
+            continue
+        props = c.get("props") or c.get("properties") or c
+        des = str(props.get("Designator") or c.get("designator") or "")
+        raw_val = str(props.get("Value") or "")
+        mpn = str(props.get("Manufacturer Part") or props.get("DeviceName") or "")
+        val = raw_val if (raw_val and not raw_val.startswith("=")) else (mpn or str(props.get("Name") or ""))
+        fp = str(props.get("FootprintName") or props.get("Footprint") or "")
+        lcsc = str(props.get("Supplier Part") or props.get("LCSC Part Name") or props.get("supplierId") or "")
+        desc = str(props.get("Description") or "")
+        datasheet = str(props.get("Datasheet") or "")
+        rated_v = parse_voltage_rating_v(props)
+
+        if des:
+            des_counts[des] += 1
+
+        pins_raw = c.get("pinInfoMap") or c.get("pins") or {}
+        pin_iter = pins_raw.items() if isinstance(pins_raw, dict) else enumerate(pins_raw)
+        comp_pins: list[dict[str, str]] = []
+        for k, pinfo in pin_iter:
+            if isinstance(pinfo, dict):
+                pnum = str(pinfo.get("number") or pinfo.get("pinNumber") or k)
+                pname = str(pinfo.get("name") or pinfo.get("pinName") or "")
+                pnet = str(pinfo.get("net") or "")
+            else:
+                pnum = str(k)
+                pname = ""
+                pnet = str(pinfo or "")
+            comp_pins.append({"pin": pnum, "name": pname, "net": pnet})
+            if pnet:
+                nets[pnet].append({"designator": des, "pin": pnum, "name": pname})
+            else:
+                unconnected_pins.append(f"{des}.{pnum}({pname})")
+
+        components.append({
+            "designator": des,
+            "value": val,
+            "mpn": mpn,
+            "footprint": fp,
+            "lcsc": lcsc,
+            "rated_voltage_v": rated_v,
+            "description": desc,
+            "datasheet": datasheet,
+            "pins": comp_pins,
+        })
+
+    components.sort(key=lambda item: item["designator"])
+    comp_by_des = {c["designator"]: c for c in components}
+
+    findings: list[dict[str, Any]] = []
+
+    # 1. Structural ERC checks
+    duplicate_designators = sorted([d for d, cnt in des_counts.items() if cnt > 1])
+    for dup in duplicate_designators:
+        findings.append({
+            "severity": "P0_BLOCKER",
+            "rule": "DUPLICATE_DESIGNATOR",
+            "target": dup,
+            "message": f"Duplicate component designator `{dup}` detected in schematic.",
+        })
+
+    single_pin_nets = sorted([n for n, members in nets.items() if len(members) == 1])
+    for spn in single_pin_nets:
+        m = nets[spn][0]
+        findings.append({
+            "severity": "P1_MAJOR",
+            "rule": "SINGLE_PIN_NET",
+            "target": spn,
+            "message": f"Net `{spn}` is only connected to `{m['designator']}.{m['pin']}` (possible net-label typo or dangling wire).",
+        })
+
+    # Collect rail voltages & MCU signal nets
+    rail_voltages: dict[str, float] = {}
+    for net_name in nets:
+        v = infer_rail_voltage(net_name, rail_overrides)
+        if v is not None:
+            rail_voltages[net_name] = v
+
+    mcu_designators = {
+        c["designator"]
+        for c in components
+        if any(kw in f"{c['value']} {c['mpn']} {c['description']}".upper() for kw in MCU_KEYWORDS)
+    }
+    mcu_driven_nets = {
+        net_name
+        for net_name, members in nets.items()
+        if net_name not in rail_voltages and any(m["designator"] in mcu_designators for m in members)
+    }
+
+    # 2. MLCC Voltage Derating Audit (<= 70% of rated voltage recommended)
+    for c in components:
+        if not c["designator"].startswith("C") or c["rated_voltage_v"] is None:
+            continue
+        pin_nets = [p["net"] for p in c["pins"] if p["net"]]
+        if len(pin_nets) == 2:
+            v0 = rail_voltages.get(pin_nets[0])
+            v1 = rail_voltages.get(pin_nets[1])
+            if v0 is not None and v1 is not None:
+                v_across = abs(v0 - v1)
+                rated = c["rated_voltage_v"]
+                ratio = v_across / rated if rated > 0 else 999.0
+                if v_across > rated:
+                    findings.append({
+                        "severity": "P0_BLOCKER",
+                        "rule": "CAP_OVERVOLTAGE",
+                        "target": c["designator"],
+                        "message": f"{c['designator']} ({c['value']}, rated {rated}V) sees {v_across:.2f}V across `{pin_nets[0]}`/`{pin_nets[1]}` ({ratio*100:.1f}% > 100%).",
+                    })
+                elif ratio > 0.70:
+                    findings.append({
+                        "severity": "P1_MAJOR",
+                        "rule": "CAP_DERATING_HIGH",
+                        "target": c["designator"],
+                        "message": f"{c['designator']} ({c['value']}, rated {rated}V) operates at {ratio*100:.1f}% of rating ({v_across:.2f}V > 70% MLCC DC-bias limit).",
+                    })
+
+    # 3. High-Side PMOS Direct 3.3V MCU Gate Drive Trap Audit
+    for c in components:
+        if not c["designator"].startswith("Q"):
+            continue
+        ident = f"{c['value']} {c['mpn']} {c['description']}".upper()
+        if not any(kw in ident for kw in PMOS_KEYWORDS):
+            continue
+        pin_by_role: dict[str, str] = {}
+        for p in c["pins"]:
+            pn = p["name"].upper()
+            if pn in ("G", "GATE") or (not pn and p["pin"] == "1"):
+                pin_by_role["G"] = p["net"]
+            elif pn in ("S", "SOURCE") or (not pn and p["pin"] == "2"):
+                pin_by_role["S"] = p["net"]
+            elif pn in ("D", "DRAIN") or (not pn and p["pin"] == "3"):
+                pin_by_role["D"] = p["net"]
+        s_net = pin_by_role.get("S", "")
+        g_net = pin_by_role.get("G", "")
+        v_source = rail_voltages.get(s_net)
+        if v_source is not None and v_source >= 4.8 and g_net in mcu_driven_nets:
+            vgs_off = 3.3 - v_source
+            findings.append({
+                "severity": "P0_BLOCKER",
+                "rule": "PMOS_HIGHSIDE_3V3_DIRECT_DRIVE",
+                "target": c["designator"],
+                "message": (
+                    f"High-side PMOS `{c['designator']}` has Source on `{s_net}` ({v_source:.1f}V) "
+                    f"and Gate `{g_net}` driven directly by 3.3V MCU (`Vgs_off = {vgs_off:.1f}V`, never turns OFF! Add NPN/NMOS pre-driver)."
+                ),
+            })
+
+    # 4. USB Type-C Sink CC1 / CC2 5.1 kOhm Pull-Down Check
+    for c in components:
+        ident = f"{c['designator']} {c['value']} {c['mpn']} {c['footprint']}".upper()
+        if "TYPE-C" not in ident and "USB-C" not in ident:
+            continue
+        cc_pins = [p for p in c["pins"] if p["name"].upper() in ("CC1", "CC2")]
+        if not cc_pins:
+            continue
+        cc_nets = {p["name"].upper(): p["net"] for p in cc_pins}
+        if len(set(cc_nets.values())) < len(cc_pins) and len(cc_pins) >= 2:
+            findings.append({
+                "severity": "P1_MAJOR",
+                "rule": "USBC_CC_SHARED_OR_OPEN",
+                "target": c["designator"],
+                "message": f"`{c['designator']}` CC1/CC2 must use two independent 5.1k pull-down nets to GND (got {cc_nets}).",
+            })
+        for cc_name, cc_net in cc_nets.items():
+            if not cc_net:
+                findings.append({
+                    "severity": "P1_MAJOR",
+                    "rule": "USBC_CC_MISSING_PULLDOWN",
+                    "target": f"{c['designator']}.{cc_name}",
+                    "message": f"`{c['designator']}.{cc_name}` is left floating; USB-C PD chargers will not supply VBUS without 5.1k pull-down.",
+                })
+                continue
+            has_5k1_gnd = False
+            for peer in nets.get(cc_net, []):
+                pcomp = comp_by_des.get(peer["designator"])
+                if not pcomp or not pcomp["designator"].startswith("R"):
+                    continue
+                rohm = parse_resistance_ohm(pcomp["value"])
+                other_nets = [x["net"] for x in pcomp["pins"] if x["net"] != cc_net]
+                if other_nets and rail_voltages.get(other_nets[0]) == 0.0 and (rohm is None or 4500.0 <= rohm <= 5700.0):
+                    has_5k1_gnd = True
+            if not has_5k1_gnd:
+                findings.append({
+                    "severity": "P1_MAJOR",
+                    "rule": "USBC_CC_INVALID_PULLDOWN",
+                    "target": f"{c['designator']}.{cc_name}",
+                    "message": f"`{c['designator']}.{cc_name}` on `{cc_net}` lacks a 5.1k resistor to GND.",
+                })
+
+    # 5. LDO Thermal Junction Temperature Audit
+    for c in components:
+        ident = f"{c['value']} {c['mpn']}".upper()
+        if not any(kw in ident for kw in LDO_KEYWORDS):
+            continue
+        vin_v = None
+        vout_v = None
+        for p in c["pins"]:
+            pn = p["name"].upper()
+            nv = rail_voltages.get(p["net"])
+            if nv is None or nv == 0.0:
+                continue
+            if any(k in pn for k in ("IN", "VIN", "VCC", "VDD")):
+                vin_v = nv
+            elif any(k in pn for k in ("OUT", "VOUT")):
+                vout_v = nv
+        if vin_v is not None and vout_v is not None and vin_v > vout_v:
+            i_ma = (ldo_loads_ma or {}).get(c["designator"], 250.0)
+            rtheta = 110.0
+            for pkg_key, rval in PACKAGE_RTHETA_JA.items():
+                if pkg_key in c["footprint"].upper():
+                    rtheta = rval
+                    break
+            pd_w = (vin_v - vout_v) * (i_ma / 1000.0)
+            tj_c = ambient_c + pd_w * rtheta
+            if tj_c > 105.0:
+                findings.append({
+                    "severity": "P1_MAJOR" if tj_c <= 125.0 else "P0_BLOCKER",
+                    "rule": "LDO_THERMAL_OVERBUDGET",
+                    "target": c["designator"],
+                    "message": (
+                        f"LDO `{c['designator']}` ({vin_v:.1f}V -> {vout_v:.1f}V @ {i_ma:.0f}mA, RthetaJA={rtheta:.0f}C/W) "
+                        f"dissipates {pd_w:.2f}W -> Tj={tj_c:.1f}C > 105C derated limit."
+                    ),
+                })
+
+    blockers = sum(1 for f in findings if f["severity"] == "P0_BLOCKER")
+    majors = sum(1 for f in findings if f["severity"] == "P1_MAJOR")
+
+    return {
+        "project": project_meta or {"projectId": jlceda_netlist.get("projectId")},
+        "passed": blockers == 0 and majors == 0,
+        "summary": {
+            "component_count": len(components),
+            "net_count": len(nets),
+            "power_rails": {k: v for k, v in sorted(rail_voltages.items())},
+            "duplicate_designators": duplicate_designators,
+            "single_pin_nets": single_pin_nets,
+            "unconnected_pin_count": len(unconnected_pins),
+            "p0_blockers": blockers,
+            "p1_majors": majors,
+        },
+        "findings": findings,
+        "unconnected_pins": unconnected_pins,
+        "components": components,
+        "nets": {k: v for k, v in sorted(nets.items())},
+    }
+
+
+def render_board_pins_header(audit_report: dict[str, Any]) -> str:
+    lines = [
+        "/* Auto-generated Board Pin & Net Manifest from EasyEDA Schematic */",
+        "#ifndef BOARD_PINS_AUTOGEN_H",
+        "#define BOARD_PINS_AUTOGEN_H",
+        "",
+    ]
+    power_set = set(audit_report["summary"]["power_rails"].keys())
+    for comp in audit_report.get("components", []):
+        if comp["designator"].startswith(("U", "USB", "J")):
+            lines.append(f"/* {comp['designator']} ({comp['value']} | {comp['footprint']}) */")
+            seen_macros: set[str] = set()
+            for p in comp["pins"]:
+                if p["net"] and p["net"] not in power_set:
+                    base = re.sub(r"[^A-Z0-9_]", "_", f"{comp['designator']}_{p['net']}".upper())
+                    macro = f"PIN_{base}_{re.sub(r'[^A-Z0-9_]', '_', p['pin'].upper())}"
+                    if macro not in seen_macros:
+                        seen_macros.add(macro)
+                        lines.append(f"#define {macro}  \"{p['pin']}\"  /* {p['name']} -> {p['net']} */")
+            lines.append("")
+    lines.append("#endif /* BOARD_PINS_AUTOGEN_H */\n")
+    return "\n".join(lines)
+
+
+def run_live_sch_audit(
+    bridge: LcedaBridge,
+    session_id: str,
+    output_json: Path | None = None,
+    header_path: Path | None = None,
+) -> dict[str, Any]:
+    res = bridge.invoke_js(session_id, SCH_EXTRACT_JS)
+    raw_str = res.get("rawNetlist") or "{}"
+    nl_obj = json.loads(raw_str) if raw_str.strip().startswith("{") else {}
+    report = audit_jlceda_netlist(nl_obj, project_meta=res.get("project"))
+    report["summary"]["sch_drc"] = res.get("schDrc")
+    if output_json:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if header_path:
+        header_path.parent.mkdir(parents=True, exist_ok=True)
+        header_path.write_text(render_board_pins_header(report), encoding="utf-8")
+    return report
