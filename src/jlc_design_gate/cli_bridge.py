@@ -132,7 +132,14 @@ class LcedaBridge:
     def open_session(self, project_path: str | None = None, headless: bool = True) -> dict[str, Any]:
         cmd = ["open", "--headless", "true" if headless else "false"]
         if project_path:
-            cmd.extend(["--path", str(project_path).replace("\\", "/")])
+            p = Path(project_path)
+            if p.is_dir():
+                for pat in ("*.eprj3", "*.eprj2", "*.eprj", "*.epro2", "*.epro", "*.elib"):
+                    hits = sorted(p.glob(pat))
+                    if hits:
+                        p = hits[0]
+                        break
+            cmd.extend(["--path", str(p).replace("\\", "/")])
         return self.run_json(cmd, timeout_sec=60.0)["value"]
 
     def close_session(self, session_id: str, destroy: bool = True) -> dict[str, Any]:
