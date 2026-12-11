@@ -1,0 +1,28 @@
+{
+  "profile_id": "tp4056",
+  "match_keywords": ["TP4056", "TC4056", "ME4057"],
+  "pin_pair_loops": [
+    {
+      "name": "VCC_INPUT_DECOUPLING_LOOP",
+      "ic_power_pin": "4",
+      "ic_return_pin": "3",
+      "cap_prefix": "C",
+      "max_loop_mm": 15.0,
+      "critical": true
+    },
+    {
+      "name": "BAT_OUTPUT_DECOUPLING_LOOP",
+      "ic_power_pin": "5",
+      "ic_return_pin": "3",
+      "cap_prefix": "C",
+      "max_loop_mm": 16.0,
+      "critical": true
+    }
+  ],
+  "epad_thermal_vias": {
+    "epad_pin": "9",
+    "net": "GND",
+    "min_vias": 2,
+    "critical": true
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "profile_id": "esp32_wroom_32e",
+  "match_keywords": ["ESP32-WROOM-32", "ESP32-S3-WROOM"],
+  "pin_pair_loops": [
+    {
+      "name": "3V3_RF_BYPASS_LOOP",
+      "ic_power_pin": "2",
+      "ic_return_pin": "1",
+      "cap_prefix": "C",
+      "max_loop_mm": 10.0,
+      "critical": true
+    },
+    {
+      "name": "EN_RC_RESET_LOOP",
+      "ic_power_pin": "3",
+      "ic_return_pin": "1",
+      "cap_prefix": "C",
+      "max_loop_mm": 15.0,
+      "critical": false
+    }
+  ],
+  "epad_thermal_vias": {
+    "epad_pin": "39",
+    "net": "GND",
+    "min_vias": 4,
+    "critical": true
+  }
+}

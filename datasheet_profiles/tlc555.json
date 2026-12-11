@@ -1,0 +1,22 @@
+{
+  "profile_id": "tlc555",
+  "match_keywords": ["TLC555", "LMC555", "ICM7555", "NE555"],
+  "pin_pair_loops": [
+    {
+      "name": "VDD_DECOUPLING_LOOP",
+      "ic_power_pin": "8",
+      "ic_return_pin": "1",
+      "cap_prefix": "C",
+      "max_loop_mm": 14.0,
+      "critical": true
+    },
+    {
+      "name": "CONT_BYPASS_LOOP",
+      "ic_power_pin": "5",
+      "ic_return_pin": "1",
+      "cap_prefix": "C",
+      "max_loop_mm": 16.0,
+      "critical": false
+    }
+  ]
+}
