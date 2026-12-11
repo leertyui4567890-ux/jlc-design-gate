@@ -23,13 +23,33 @@ from typing import Any
 from .cli_bridge import LcedaBridge
 
 SCH_EXTRACT_JS = r"""
-const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
-if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Document?.waitForAllDocsConsistent) {
-  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
+if (eda.dmt_Project?.waitForReady) {
+  await eda.dmt_Project.waitForReady(undefined, 30000);
 }
-const project = await eda.dmt_Project.getCurrentProjectInfo();
+let project = await eda.dmt_Project.getCurrentProjectInfo();
+if (!project) {
+  for (let i = 0; i < 15 && !project; i++) {
+    await new Promise(r => setTimeout(r, 400));
+    project = await eda.dmt_Project.getCurrentProjectInfo();
+  }
+}
 if (!project) {
   throw new Error('No project is open in this session.');
+}
+let doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (doc?.documentType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
+  const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
+  const pageUuid = boards[0]?.schematic?.page?.[0]?.uuid;
+  if (pageUuid) {
+    const tabId = await eda.dmt_EditorControl.openDocument(pageUuid);
+    if (eda.dmt_EditorControl?.waitForDocumentReady) {
+      await eda.dmt_EditorControl.waitForDocumentReady(tabId || pageUuid, 30000);
+    }
+    doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  }
+}
+if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Document?.waitForAllDocsConsistent) {
+  await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 });
 }
 let schDrc = null;
 if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE && eda.sch_Drc?.check) {
