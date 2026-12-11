@@ -47,6 +47,9 @@ if (doc?.documentType !== EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
   const pageUuid = pageObj?.uuid || boards[0]?.schematic?.page?.[0]?.uuid;
   if (pageUuid) {
     const tabId = await eda.dmt_EditorControl.openDocument(pageUuid);
+    if (tabId && eda.dmt_EditorControl?.activateDocument) {
+      try { await eda.dmt_EditorControl.activateDocument(tabId); } catch {}
+    }
     if (eda.dmt_EditorControl?.waitForDocumentReady) {
       await eda.dmt_EditorControl.waitForDocumentReady(tabId || pageUuid, 30000);
     }
@@ -120,8 +123,36 @@ if (doc?.documentType === EDMT_EditorDocumentType.SCHEMATIC_PAGE) {
       net: String(w.getState_Net?.() || ''),
       line: w.getState_Line?.() || [],
     }));
+    const wireNetSet = new Set(visWires.map(w => w.net).filter(Boolean));
 
-    visualLayout = { pageWidth, pageHeight, showTitleBlock, components: visComps, wires: visWires };
+    const netLabels = [];
+    if (eda.sch_PrimitiveAttribute?.getAll) {
+      const sAttrs = (await eda.sch_PrimitiveAttribute.getAll()) || [];
+      const seenLabelKeys = new Set();
+      for (const a of sAttrs) {
+        const key = String(a.getState_Key?.() || '');
+        const val = String(a.getState_Value?.() || '').trim();
+        const ax = a.getState_X?.();
+        const ay = a.getState_Y?.();
+        if (ax === null || ax === undefined || ay === null || ay === undefined || !val) continue;
+        if ((key === 'Name' || key === 'Global Net Name') && wireNetSet.has(val)) {
+          const dedup = `${val}@${Number(ax).toFixed(1)},${Number(ay).toFixed(1)}`;
+          if (!seenLabelKeys.has(dedup)) {
+            seenLabelKeys.add(dedup);
+            netLabels.push({
+              id: a.getState_PrimitiveId?.(),
+              key,
+              net: val,
+              x: Number(ax),
+              y: Number(ay),
+              rotation: Number(a.getState_Rotation?.() || 0),
+            });
+          }
+        }
+      }
+    }
+
+    visualLayout = { pageWidth, pageHeight, showTitleBlock, components: visComps, wires: visWires, netLabels };
   }
 }
 
@@ -272,45 +303,68 @@ def audit_schematic_visual_layout(visual_layout: dict[str, Any] | None) -> list[
                     "message": f"Schematic symbols `{da}` and `{db}` overlap or touch ({fa} vs {fb}).",
                 })
 
-    # Inline wire net-name text overlap against component bodies & pin-number zones!
-    for w in visual_layout.get("wires", []):
-        net = (w.get("net") or "").strip()
-        pts = w.get("line") or []
-        if not net or len(pts) < 2:
-            continue
-        # Normalize flat `[x1, y1, x2, y2]` or nested `[[x1, y1], [x2, y2]]`
-        norm_pts: list[tuple[float, float]] = []
-        if isinstance(pts[0], (list, tuple)):
-            norm_pts = [(float(p[0]), float(p[1])) for p in pts if len(p) >= 2]
-        else:
-            nums = [float(v) for v in pts if isinstance(v, (int, float))]
-            norm_pts = [(nums[k], nums[k + 1]) for k in range(0, len(nums) - 1, 2)]
-        if len(norm_pts) < 2:
-            continue
+    # Net-label / power-flag text overlap against component bodies & pin-number zones!
+    explicit_labels = visual_layout.get("netLabels")
+    if isinstance(explicit_labels, list):
+        for nl in explicit_labels:
+            net = (nl.get("net") or "").strip()
+            if not net:
+                continue
+            lx, ly = float(nl.get("x") or 0.0), float(nl.get("y") or 0.0)
+            text_len = max(len(net) * 6.8, 16.0)
+            is_global_flag = nl.get("key") == "Global Net Name"
+            if is_global_flag:
+                label_box = (lx - text_len / 2.0, ly - 4.0, lx + text_len / 2.0, ly + 5.0)
+            else:
+                label_box = (lx, ly + 1.0, lx + text_len, ly + 10.0)
+            for des, body_box, full_box in comp_boxes:
+                pin_zone = (full_box[0] + 2.0, full_box[1] + 2.0, full_box[2] - 2.0, full_box[3] - 2.0)
+                if _boxes_overlap(label_box, body_box) or _boxes_overlap(label_box, pin_zone):
+                    findings.append({
+                        "severity": "P1_MAJOR",
+                        "rule": "SCH_WIRE_LABEL_OVERLAP",
+                        "target": f"{net}@{des}",
+                        "message": (
+                            f"Net label `{net}` at ({lx:.0f},{ly:.0f}) overlaps `{des}` pin numbers or symbol body!"
+                        ),
+                    })
+                    break
+    else:
+        for w in visual_layout.get("wires", []):
+            net = (w.get("net") or "").strip()
+            pts = w.get("line") or []
+            if not net or len(pts) < 2:
+                continue
+            norm_pts: list[tuple[float, float]] = []
+            if isinstance(pts[0], (list, tuple)):
+                norm_pts = [(float(p[0]), float(p[1])) for p in pts if len(p) >= 2]
+            else:
+                nums = [float(v) for v in pts if isinstance(v, (int, float))]
+                norm_pts = [(nums[k], nums[k + 1]) for k in range(0, len(nums) - 1, 2)]
+            if len(norm_pts) < 2:
+                continue
 
-        # EasyEDA places wire group net name near the midpoint of the first/center segment extending right (or up if vertical)
-        (x1, y1), (x2, y2) = norm_pts[0], norm_pts[1]
-        mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        text_len = max(len(net) * 6.8, 16.0)
-        if abs(x2 - x1) >= abs(y2 - y1):
-            label_box = (mx, my + 1.0, mx + text_len, my + 10.0)
-        else:
-            label_box = (mx - 10.0, my, mx - 1.0, my + text_len)
+            (x1, y1), (x2, y2) = norm_pts[0], norm_pts[1]
+            mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            text_len = max(len(net) * 6.8, 16.0)
+            if abs(x2 - x1) >= abs(y2 - y1):
+                label_box = (mx, my + 1.0, mx + text_len, my + 10.0)
+            else:
+                label_box = (mx - 10.0, my, mx - 1.0, my + text_len)
 
-        for des, body_box, full_box in comp_boxes:
-            # Shrink full_box by 2 units at the pin tip so touching the pin endpoint itself isn't flagged unless text crosses into pin-number zone or body!
-            pin_zone = (full_box[0] + 2.0, full_box[1] + 2.0, full_box[2] - 2.0, full_box[3] - 2.0)
-            if _boxes_overlap(label_box, body_box) or _boxes_overlap(label_box, pin_zone):
-                findings.append({
-                    "severity": "P1_MAJOR",
-                    "rule": "SCH_WIRE_LABEL_OVERLAP",
-                    "target": f"{net}@{des}",
-                    "message": (
-                        f"Inline wire net label `{net}` at ({mx:.0f},{my:.0f}) overlaps `{des}` pin numbers or symbol body! "
-                        "Use Power/Ground flags, direct wires without inline `net`, or longer horizontal stubs with outer net labels."
-                    ),
-                })
-                break
+            for des, body_box, full_box in comp_boxes:
+                pin_zone = (full_box[0] + 2.0, full_box[1] + 2.0, full_box[2] - 2.0, full_box[3] - 2.0)
+                if _boxes_overlap(label_box, body_box) or _boxes_overlap(label_box, pin_zone):
+                    findings.append({
+                        "severity": "P1_MAJOR",
+                        "rule": "SCH_WIRE_LABEL_OVERLAP",
+                        "target": f"{net}@{des}",
+                        "message": (
+                            f"Inline wire net label `{net}` at ({mx:.0f},{my:.0f}) overlaps `{des}` pin numbers or symbol body! "
+                            "Use Power/Ground flags, direct wires without inline `net`, or longer horizontal stubs with outer net labels."
+                        ),
+                    })
+                    break
 
     return findings
 

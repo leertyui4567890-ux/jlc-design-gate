@@ -35,10 +35,28 @@ class TestLiveLcedaEndToEnd(unittest.TestCase):
         if not demo_proj.is_dir():
             return
 
-        opened = bridge.open_session(project_path=str(demo_proj), headless=True)
-        sid = opened["sessionId"]
+        alive_match = next(
+            (
+                s for s in bridge.list_sessions()
+                if s.get("status") == "alive"
+                and (
+                    demo_proj.name in str(s.get("title") or "")
+                    or demo_proj.name in str(s.get("path") or "")
+                )
+            ),
+            None,
+        )
+        created_headless = False
+        if alive_match:
+            sid = alive_match["sessionId"]
+        else:
+            opened = bridge.open_session(project_path=str(demo_proj), headless=True)
+            sid = opened["sessionId"]
+            created_headless = True
+
         try:
             sch_rep = run_live_sch_audit(bridge, sid)
+            self.assertTrue(sch_rep["passed"], msg=sch_rep["findings"])
             self.assertEqual(sch_rep["summary"]["component_count"], 18)
             self.assertEqual(sch_rep["summary"]["single_pin_nets"], [])
 
@@ -49,7 +67,8 @@ class TestLiveLcedaEndToEnd(unittest.TestCase):
                 self.assertTrue(pcb_rep["datasheet_gate"]["gate_passed"], msg=pcb_rep["datasheet_gate"])
                 self.assertTrue(svg_path.is_file())
         finally:
-            bridge.close_session(sid, destroy=True)
+            if created_headless:
+                bridge.close_session(sid, destroy=True)
 
 
 if __name__ == "__main__":

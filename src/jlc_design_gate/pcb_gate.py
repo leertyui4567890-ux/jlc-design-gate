@@ -50,9 +50,13 @@ if (doc?.documentType !== EDMT_EditorDocumentType.PCB) {
   const pcbUuid = boards[0]?.pcb?.uuid || ((await eda.dmt_Pcb.getAllPcbsInfo()) || [])[0]?.uuid;
   if (!pcbUuid) throw new Error('No PCB document found in current project.');
   const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
+  if (tabId && eda.dmt_EditorControl?.activateDocument) {
+    try { await eda.dmt_EditorControl.activateDocument(tabId); } catch {}
+  }
   if (eda.dmt_EditorControl?.waitForDocumentReady) {
     await eda.dmt_EditorControl.waitForDocumentReady(tabId || pcbUuid, 30000);
   }
+  await new Promise(r => setTimeout(r, 300));
   doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 }
 
