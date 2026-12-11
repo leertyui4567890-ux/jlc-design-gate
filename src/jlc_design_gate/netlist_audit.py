@@ -65,17 +65,26 @@ MCU_KEYWORDS = ("STM32", "GD32", "ESP32", "CH32", "NRF52", "FR30", "AT32", "APM3
 LDO_KEYWORDS = ("AMS1117", "AP7361", "ME6211", "XC6206", "HT7333", "RT9013", "TLV1117", "LDL1117", "MIC5205")
 
 
+SIGNAL_NET_EXCLUSIONS = (
+    "ADC", "SENSE", "SNS", "MON", "DET", "DIV", "FB",
+    "EN", "CTRL", "PWM", "LED", "CHRG", "PROG", "FAULT", "INT", "RST",
+)
+
+
 def infer_rail_voltage(net_name: str, overrides: dict[str, float] | None = None) -> float | None:
     if overrides and net_name in overrides:
         return overrides[net_name]
     u = net_name.upper()
     if u in ("GND", "AGND", "PGND", "DGND", "VSS"):
         return 0.0
-    if "VBUS" in u or u in ("5V", "+5V", "VCC_5V", "VDD_5V", "5V0"):
+    tokens = [t for t in re.split(r"[^A-Z0-9]+", u) if t]
+    if any(tok in SIGNAL_NET_EXCLUSIONS for tok in tokens):
+        return None
+    if "VBUS" in tokens or u in ("5V", "+5V", "VCC_5V", "VDD_5V", "5V0"):
         return 5.0
-    if "3V3" in u or "3.3V" in u or u in ("VCC_3V3", "VDD_3V3", "+3V3"):
+    if "3V3" in tokens or "3.3V" in u or u in ("VCC_3V3", "VDD_3V3", "+3V3"):
         return 3.3
-    if "VBAT" in u or "LI_ION" in u or u in ("BAT+", "BAT"):
+    if u in ("VBAT", "+VBAT", "VCC_BAT", "LI_ION", "BAT+", "BAT"):
         return 4.2
     m_v = re.search(r"(?:^|[_+])(\d+)V(\d)?(?:$|_)", u)
     if m_v:
